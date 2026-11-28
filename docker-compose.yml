@@ -1,0 +1,28 @@
+services:
+  node1:
+    build: .
+    environment:
+      STATE_DIR: /state
+      PORT: "7000"
+    volumes:
+      - node1_state:/state
+    networks: [overlay]
+
+  node2:
+    build: .
+    environment:
+      STATE_DIR: /state
+      PORT: "7000"
+      BOOTSTRAP_PEERS: "node1:7000"
+    volumes:
+      - node2_state:/state
+    depends_on: [node1]
+    networks: [overlay]
+
+volumes:
+  node1_state:
+  node2_state:
+
+networks:
+  overlay:
+    driver: bridge
