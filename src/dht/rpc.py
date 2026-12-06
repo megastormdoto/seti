@@ -1,28 +1,46 @@
 import asyncio
 import uuid
 import cbor2
-from typing import Dict, List
+import ssl
+from typing import Dict, List, Optional
+from cryptography import x509
+from cryptography.x509.oid import NameOID
 from src.transport.frame import Frame, read_frame, MsgType, PROTOCOL_VERSION, FLAG_RESPONSE, DEFAULT_TIMEOUT
 from src.dht.kbucket import Contact
 from src.dht.record import NodeRecord
 
 
 class RpcManager:
-    def __init__(self, local_id: bytes, local_port: int, local_host: str = "127.0.0.1"):
+    def __init__(self, local_id: bytes, local_port: int, local_host: str = "127.0.0.1", ssl_context: Optional[ssl.SSLContext] = None):
         self.pending: Dict[bytes, asyncio.Future] = {}
         self.local_id = local_id
         self.local_port = local_port
-        self.local_host = local_host  # Добавлено для корректной работы в Docker/сети
+        self.local_host = local_host
+        self.ssl_context = ssl_context
 
-    async def _send_request(self, host: str, port: int, msg_type: int, payload: bytes) -> Frame:
+    async def _send_request(self, host: str, port: int, msg_type: int, payload: bytes, expected_peer_id: Optional[bytes] = None) -> Frame:
         rid = uuid.uuid4().bytes
         fut = asyncio.get_running_loop().create_future()
         self.pending[rid] = fut
 
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port), timeout=DEFAULT_TIMEOUT
+                asyncio.open_connection(host, port, ssl=self.ssl_context), timeout=DEFAULT_TIMEOUT
             )
+
+            # Проверка привязки сертификата к NodeID
+            if self.ssl_context and expected_peer_id:
+                ssl_obj = writer.get_extra_info("ssl_object")
+                peer_cert_der = ssl_obj.getpeercert(binary_form=True)
+                if peer_cert_der:
+                    cert = x509.load_der_x509_certificate(peer_cert_der)
+                    cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+                    if not cn_attrs:
+                        raise ValueError("Certificate missing CN")
+                    cn = cn_attrs[0].value
+                    if bytes.fromhex(cn) != expected_peer_id:
+                        raise ValueError(f"TLS Certificate NodeID mismatch! Expected {expected_peer_id.hex()}, got {cn}")
+
             frame = Frame(PROTOCOL_VERSION, msg_type, 0, rid, payload)
             writer.write(frame.encode())
             await writer.drain()
@@ -30,7 +48,7 @@ class RpcManager:
             resp = await asyncio.wait_for(read_frame(reader), timeout=DEFAULT_TIMEOUT)
 
             if resp.request_id != rid:
-                raise ValueError(f"Request ID mismatch: expected {rid.hex()}, got {resp.request_id.hex()}")
+                raise ValueError(f"Request ID mismatch")
             if not (resp.flags & FLAG_RESPONSE):
                 raise ValueError("Not a response frame")
 
@@ -42,15 +60,13 @@ class RpcManager:
                 await writer.wait_closed()
 
     async def ping(self, contact: Contact) -> bool:
-        """PING для проверки жизни контакта."""
         try:
-            await self._send_request(contact.host, contact.port, MsgType.PING, b"")
+            await self._send_request(contact.host, contact.port, MsgType.PING, b"", expected_peer_id=contact.node_id)
             return True
         except Exception:
             return False
 
     async def find_node(self, contact: Contact, target_id: bytes) -> List[Contact]:
-        """RPC FIND_NODE."""
         req_data = {"target": target_id}
         if self.local_id:
             req_data["sender"] = {
@@ -58,9 +74,10 @@ class RpcManager:
                 "host": self.local_host,
                 "port": self.local_port
             }
-
         payload = cbor2.dumps(req_data, canonical=True)
-        resp = await self._send_request(contact.host, contact.port, MsgType.FIND_NODE_REQUEST, payload)
+        resp = await self._send_request(
+            contact.host, contact.port, MsgType.FIND_NODE_REQUEST, payload, expected_peer_id=contact.node_id
+        )
 
         data = cbor2.loads(resp.payload)
         contacts = []
@@ -73,11 +90,9 @@ class RpcManager:
         return contacts
 
     async def store(self, contact: Contact, record_bytes: bytes) -> bool:
-        """STORE_REQUEST: отправляет сериализованную запись, ждёт STORE_RESPONSE."""
         try:
             resp = await self._send_request(
-                contact.host, contact.port,
-                MsgType.STORE_REQUEST, record_bytes,
+                contact.host, contact.port, MsgType.STORE_REQUEST, record_bytes, expected_peer_id=contact.node_id
             )
             if resp.type != MsgType.STORE_RESPONSE:
                 return False
@@ -87,15 +102,9 @@ class RpcManager:
             return False
 
     async def find_value(self, contact: Contact, key: bytes):
-        """FIND_VALUE_REQUEST.
-
-        Возвращает ("record", NodeRecord) если запись найдена,
-        ("contacts", List[Contact]) если хранитель записи не знает.
-        """
         req = cbor2.dumps({"key": key}, canonical=True)
         resp = await self._send_request(
-            contact.host, contact.port,
-            MsgType.FIND_VALUE_REQUEST, req,
+            contact.host, contact.port, MsgType.FIND_VALUE_REQUEST, req, expected_peer_id=contact.node_id
         )
         data = cbor2.loads(resp.payload)
         if data.get("found"):

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import uuid
+import ssl
 from pathlib import Path
 
 import cbor2
@@ -15,6 +16,8 @@ from src.dht.lookup import iterative_find_node
 from src.dht.rpc import RpcManager
 from src.dht.record import NodeRecord
 from src.dht.storage import RecordStorage
+from src.security.certs import generate_self_signed_cert
+from src.security.tls import create_server_context, create_client_context
 
 
 class Node:
@@ -27,10 +30,28 @@ class Node:
         self.key = load_identity(key_path) if key_path.exists() else generate_identity(key_path)
         self.nid = node_id(self.key)
 
-        self.routing = RoutingTable(self.nid, k=self.k)
-        self.rpc = RpcManager(local_id=self.nid, local_port=self.port)
+        # Генерация TLS сертификатов
+        self.cert_path = state_dir / "node.pem"
+        self.tls_key_path = state_dir / "node_tls_key.pem"
+        if not self.cert_path.exists() or not self.tls_key_path.exists():
+            generate_self_signed_cert(self.key, self.nid, self.cert_path, self.tls_key_path)
 
-        # Хранилище DHT-записей (Этап 3)
+        self.routing = RoutingTable(self.nid, k=self.k)
+
+        # Настройка SSL контекста для клиента (доверяем всем, проверка NodeID в RPC)
+        self.client_ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.client_ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.client_ssl_ctx.check_hostname = False
+        self.client_ssl_ctx.verify_mode = ssl.CERT_NONE
+        self.client_ssl_ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.tls_key_path))
+
+        self.rpc = RpcManager(
+            local_id=self.nid,
+            local_port=self.port,
+            ssl_context=self.client_ssl_ctx
+        )
+
+        # Хранилище DHT-записей
         self.storage = RecordStorage(ttl_max=300.0)
 
     async def handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -106,6 +127,10 @@ class Node:
 
         except (asyncio.IncompleteReadError, ConnectionResetError, FrameError) as e:
             pass
+        except Exception as e:
+            import traceback
+            print(f"[{tag}] conn error: {type(e).__name__}: {e}")
+            traceback.print_exc()
         finally:
             writer.close()
             try:
@@ -117,7 +142,7 @@ class Node:
         tag = self.nid.hex()[:8]
         print(f"[{tag}] bootstrapping from {peer_host}:{peer_port}")
         try:
-            reader, writer = await asyncio.open_connection(peer_host, peer_port)
+            reader, writer = await asyncio.open_connection(peer_host, peer_port, ssl=self.client_ssl_ctx)
             rid = uuid.uuid4().bytes
             writer.write(Frame(PROTOCOL_VERSION, MsgType.PING, 0, rid, b"").encode())
             await writer.drain()
@@ -159,66 +184,42 @@ class Node:
         return bytes.fromhex(target_hex.ljust(64, '0'))
 
     async def put_record(self, rec, r: int = 3) -> bool:
-        """Репликация записи на R ближайших к ключу узлов.
-        Успех — если хотя бы 2 из 3 подтвердили.
-        """
         key = rec.record_key()
-        # Сохраняем локально (мы тоже можем быть хранителем)
         self.storage.put(rec)
-
-        # Ищем R ближайших к ключу узлов
         candidates = self.routing.closest(key, n=r)
-        # Исключаем себя, если попали в список
         candidates = [c for c in candidates if c.node_id != self.nid]
 
         if not candidates:
             print(f"[{self.nid.hex()[:8]}] put_record: no candidates in routing table")
             return False
 
-        # Рассылаем STORE параллельно
         results = await asyncio.gather(
             *[self.rpc.store(c, rec.to_bytes()) for c in candidates],
             return_exceptions=True
         )
-
-        # Считаем успехи (не исключения и True)
         ok_count = sum(1 for r in results if r is True)
         print(f"[{self.nid.hex()[:8]}] put_record: {ok_count}/{len(candidates)} replicas confirmed")
-
-        # Требование ТЗ: успех при подтверждении от >= 2 реплик.
-        # Если кандидатов меньше 2, достаточно всех доступных.
-        required = min(2, len(candidates))
-        return ok_count >= required
+        return ok_count >= min(2, len(candidates))
 
     async def get_record(self, key: bytes) -> NodeRecord | None:
-        """Поиск записи: сначала в своём хранилище, потом через FIND_VALUE у соседей."""
-        # 1. Локально
         rec = self.storage.get(key)
         if rec is not None:
             return rec
 
-        # 2. Итеративный поиск среди ближайших
         candidates = self.routing.closest(key, n=self.k)
         if not candidates:
             return None
 
-        # Проходимся по кандидатам, пока не найдем
         for c in candidates:
             try:
                 kind, value = await self.rpc.find_value(c, key)
                 if kind == "record":
-                    # Проверяем, что запись валидна и не устарела
                     if value.is_valid():
-                        self.storage.put(value)  # кэшируем локально
+                        self.storage.put(value)
                         return value
-                elif kind == "contacts":
-                    # Хранитель не знает, но дал контакты. Можно было бы
-                    # расширить поиск, но для этапа 3 достаточно одной итерации.
-                    pass
             except Exception as e:
                 print(f"[{self.nid.hex()[:8]}] get_record: RPC to {c.node_id.hex()[:8]} failed: {e}")
                 continue
-
         return None
 
     async def cli(self):
@@ -262,9 +263,17 @@ class Node:
                 print(f"CLI error: {e}")
 
     async def run(self):
-        server = await asyncio.start_server(self.handle_conn, "0.0.0.0", self.port)
+        # Создаем серверный SSL контекст
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        srv_ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.tls_key_path))
+
+        # Сервер принимает любой сертификат (проверка NodeID делается в RPC)
+        srv_ctx.verify_mode = ssl.CERT_NONE
+
+        server = await asyncio.start_server(self.handle_conn, "0.0.0.0", self.port, ssl=srv_ctx)
         tag = self.nid.hex()[:8]
-        print(f"[{tag}] listening on :{self.port}")
+        print(f"[{tag}] listening on :{self.port} (TLS 1.3)")
         print(f"[{tag}] Type 'help' for commands")
 
         async with server:
