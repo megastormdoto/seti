@@ -28,7 +28,6 @@ class RpcManager:
                 asyncio.open_connection(host, port, ssl=self.ssl_context), timeout=DEFAULT_TIMEOUT
             )
 
-            # Проверка привязки сертификата к NodeID
             if self.ssl_context and expected_peer_id:
                 ssl_obj = writer.get_extra_info("ssl_object")
                 peer_cert_der = ssl_obj.getpeercert(binary_form=True)
@@ -115,3 +114,42 @@ class RpcManager:
             for c in data.get("contacts", [])
         ]
         return ("contacts", contacts)
+
+    async def tunnel_build(self, contact: Contact, tunnel_data: dict) -> bool:
+        payload = cbor2.dumps(tunnel_data, canonical=True)
+        try:
+            resp = await self._send_request(
+                contact.host, contact.port,
+                MsgType.TUNNEL_BUILD, payload,
+                expected_peer_id=contact.node_id,
+            )
+            if resp.type == MsgType.TUNNEL_BUILD_OK:
+                return True
+            if resp.type == MsgType.TUNNEL_BUILD_FAIL:
+                return False
+            return False
+        except Exception:
+            return False
+
+    async def tunnel_data(self, contact: Contact, tunnel_id: bytes, payload: bytes) -> bool:
+        req = {"tunnel_id": tunnel_id, "payload": payload}
+        try:
+            resp = await self._send_request(
+                contact.host, contact.port,
+                MsgType.TUNNEL_DATA, cbor2.dumps(req, canonical=True),
+                expected_peer_id=contact.node_id,
+            )
+            return resp.type == MsgType.TUNNEL_ACK
+        except Exception:
+            return False
+
+    async def app_message(self, contact: Contact, payload: bytes) -> bool:
+        try:
+            resp = await self._send_request(
+                contact.host, contact.port,
+                MsgType.APP_MESSAGE, payload,
+                expected_peer_id=contact.node_id,
+            )
+            return resp.type == MsgType.APP_ACK
+        except Exception:
+            return False

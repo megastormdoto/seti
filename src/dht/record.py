@@ -22,6 +22,7 @@ class NodeRecord:
     sequence_number: int
     issued_at: float
     expires_at: float
+    encryption_public_key: bytes = b""
     signature: bytes = b""
 
     def unsigned_dict(self) -> dict:
@@ -32,6 +33,7 @@ class NodeRecord:
             "sequence_number": self.sequence_number,
             "issued_at": self.issued_at,
             "expires_at": self.expires_at,
+            "encryption_public_key": self.encryption_public_key,
         }
 
     def to_bytes(self) -> bytes:
@@ -49,6 +51,7 @@ class NodeRecord:
             sequence_number=int(d["sequence_number"]),
             issued_at=float(d["issued_at"]),
             expires_at=float(d["expires_at"]),
+            encryption_public_key=bytes(d.get("encryption_public_key", b"")),
             signature=bytes(d["signature"]),
         )
 
@@ -92,7 +95,8 @@ class NodeRecord:
 def make_record(private_key: Ed25519PrivateKey,
                 addresses: List[str],
                 sequence_number: int,
-                ttl: float = 180.0) -> NodeRecord:
+                ttl: float = 180.0,
+                encryption_public_key: bytes = b"") -> NodeRecord:
     from src.identity.keys import public_key_bytes, node_id
     now = time.time()
     rec = NodeRecord(
@@ -102,6 +106,7 @@ def make_record(private_key: Ed25519PrivateKey,
         sequence_number=sequence_number,
         issued_at=now,
         expires_at=now + ttl,
+        encryption_public_key=encryption_public_key,
     )
     rec.sign(private_key)
     return rec
