@@ -7,6 +7,7 @@ from pathlib import Path
 import cbor2
 
 from src.identity.keys import load_identity, generate_identity, node_id
+from src.transport.replay import ReplayWindow
 from src.transport.frame import (
     Frame, read_frame, MsgType, PROTOCOL_VERSION, FLAG_RESPONSE, FrameError,
 )
@@ -57,9 +58,15 @@ class Node:
     async def handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
         tag = self.nid.hex()[:8]
+        replay = ReplayWindow()  # Окно защиты от replay для текущей сессии
         try:
             while True:
                 frame = await read_frame(reader)
+
+                # Защита от replay: если request_id уже видели в этой сессии — отбрасываем
+                if not replay.check_and_add(frame.request_id):
+                    print(f"[{tag}] REPLAY DETECTED: request_id {frame.request_id.hex()[:8]} — dropping")
+                    continue
 
                 if frame.type == MsgType.PING:
                     payload = cbor2.dumps({"node_id": self.nid.hex()}, canonical=True)
