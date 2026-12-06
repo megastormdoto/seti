@@ -1,0 +1,12 @@
+﻿failure_type,iteration,node_stopped,recovery_time_ms,success,details
+replica_failure,1,5,1330,True,setup_ok=3
+replica_failure,2,9,1290,True,setup_ok=0
+replica_failure,3,9,1337,True,setup_ok=3
+replica_failure,4,13,1360,True,setup_ok=3
+replica_failure,5,4,1335,True,setup_ok=3
+relay_failure,1,7,1951,True,initial=True
+relay_failure,2,7,1609,True,initial=True
+relay_failure,3,7,1585,True,initial=True
+relay_failure,4,7,1711,True,initial=True
+relay_failure,5,7,1729,True,initial=True
+bootstrap_failure,1,1,2403,True,lookup_after_bootstrap_down
