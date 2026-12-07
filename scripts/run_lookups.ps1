@@ -48,17 +48,14 @@ import asyncio, ssl
 from pathlib import Path
 from src.identity.keys import load_identity, node_id
 from src.dht.rpc import RpcManager
+from src.security.tls import create_client_context
 from src.dht.kbucket import Contact
 from src.dht.lookup import iterative_find_node
 
 async def main():
     state = Path('state$initIdx')
     nid = node_id(load_identity(state / 'node_key.ed25519'))
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain(certfile=str(state / 'node.pem'), keyfile=str(state / 'node_tls_key.pem'))
+    ctx = create_client_context(state / "node.pem", state / "node_tls_key.pem", Path("trusted-peers.pem"))
     rpc = RpcManager(local_id=nid, local_port=$initPort, ssl_context=ctx)
     target = bytes.fromhex('$targetId')
 

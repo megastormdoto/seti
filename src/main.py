@@ -1,7 +1,7 @@
 import asyncio
 import os
+import time
 import uuid
-import ssl
 from pathlib import Path
 from typing import Optional
 
@@ -15,11 +15,12 @@ from src.transport.frame import (
 from src.dht.kbucket import Contact
 from src.dht.routing import RoutingTable
 from src.dht.lookup import iterative_find_node
+from src.dht.xor import distance_int
 from src.dht.rpc import RpcManager
-from src.dht.record import NodeRecord
+from src.dht.record import NodeRecord, make_record
 from src.dht.storage import RecordStorage
 from src.security.certs import generate_self_signed_cert
-from src.security.tls import create_server_context, create_client_context
+from src.security.tls import create_server_context, create_client_context, peer_node_id
 from src.security.e2e import (
     generate_x25519_keypair, derive_shared_key, encrypt_message, decrypt_message,
 )
@@ -27,7 +28,7 @@ from src.tunnel.manager import Tunnel, TunnelState, new_tunnel
 
 
 class Node:
-    def __init__(self, state_dir: Path, port: int, k: int = 3):
+    def __init__(self, state_dir: Path, port: int, k: int = 3, *, trust_bundle: Optional[Path] = None):
         self.state_dir = state_dir
         self.port = port
         self.k = k
@@ -43,30 +44,69 @@ class Node:
 
         self.routing = RoutingTable(self.nid, k=self.k)
 
-        self.client_ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        self.client_ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        self.client_ssl_ctx.check_hostname = False
-        self.client_ssl_ctx.verify_mode = ssl.CERT_NONE
-        self.client_ssl_ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.tls_key_path))
+        self.trust_bundle = trust_bundle or Path(os.environ.get("TLS_TRUST_BUNDLE", "trusted-peers.pem"))
+        self.client_ssl_ctx = create_client_context(
+            self.cert_path, self.tls_key_path, self.trust_bundle,
+        )
 
         self.rpc = RpcManager(
             local_id=self.nid,
             local_port=self.port,
-            ssl_context=self.client_ssl_ctx
+            ssl_context=self.client_ssl_ctx,
+            local_host=os.environ.get("ADVERTISE_HOST", "127.0.0.1"),
         )
 
         self.storage = RecordStorage(ttl_max=300.0)
         self.tunnels = {}
+        self.tunnel_predecessors = {}
         self.app_inbox = []
+        self.received_messages = ReplayWindow()
 
         # E2E ключ для прикладных сообщений
         self.e2e_priv, self.e2e_pub = generate_x25519_keypair()
+
+    async def remember_contact(self, contact: Contact):
+        oldest = self.routing.add(contact)
+        if oldest is None:
+            return
+        bucket = self.routing.bucket_for(contact.node_id)
+        online = await self.rpc.ping(oldest)
+        if bucket.contacts() and bucket.contacts()[0] == oldest:
+            if online:
+                bucket.keep_oldest()
+            else:
+                bucket.replace_oldest(contact)
+
+    async def maintain_dht(self):
+        interval = float(os.environ.get("DHT_MAINTENANCE_INTERVAL", "60"))
+        ttl = float(os.environ.get("DHT_RECORD_TTL", "180"))
+        if not 0 < interval <= ttl / 2:
+            raise ValueError("DHT maintenance interval must be positive and at most half the TTL")
+        host = os.environ.get("ADVERTISE_HOST", "127.0.0.1")
+        while True:
+            contacts = self.routing.closest(self.nid, self.k)
+            self.storage.purge_expired()
+            for tunnel_id, tunnel in list(self.tunnels.items()):
+                if time.monotonic() - tunnel.created_at >= tunnel.ttl:
+                    self.tunnels.pop(tunnel_id, None)
+                    self.tunnel_predecessors.pop(tunnel_id, None)
+            if contacts:
+                stats = await iterative_find_node(self.nid, self.nid, contacts, self.rpc.find_node, self.k)
+                for contact in stats.result:
+                    await self.remember_contact(contact)
+                record = make_record(
+                    self.key, [f"{host}:{self.port}"], time.time_ns(),
+                    ttl=ttl, encryption_public_key=self.e2e_pub,
+                )
+                await self.put_record(record)
+            await asyncio.sleep(interval)
 
     async def handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
         tag = self.nid.hex()[:8]
         replay = ReplayWindow()
         try:
+            authenticated_id = peer_node_id(writer)
             while True:
                 frame = await read_frame(reader)
 
@@ -92,13 +132,15 @@ class Node:
                                 host=sender["host"],
                                 port=sender["port"]
                             )
-                            self.routing.add(sender_contact)
+                            if sender_contact.node_id == authenticated_id:
+                                await self.remember_contact(sender_contact)
                         except Exception as e:
                             print(f"[{tag}] error adding sender: {e}")
 
                     closest = self.routing.closest(target, n=self.k)
-                    if self.nid != target:
-                        closest.append(Contact(self.nid, "127.0.0.1", self.port))
+                    advertised_host = os.environ.get("ADVERTISE_HOST", "127.0.0.1")
+                    closest.append(Contact(self.nid, advertised_host, self.port))
+                    closest.sort(key=lambda contact: distance_int(target, contact.node_id))
 
                     resp_contacts = [{"id": c.node_id.hex(), "host": c.host, "port": c.port} for c in closest[:self.k]]
                     payload = cbor2.dumps({"contacts": resp_contacts}, canonical=True)
@@ -141,14 +183,32 @@ class Node:
                     tunnel_id = bytes(req["tunnel_id"])
                     dest_id = bytes(req["destination_id"])
 
-                    if path[index]["id"] != self.nid.hex():
+                    dest = req["destination"]
+                    route_ids = [hop["id"] for hop in path]
+                    if (
+                        not 2 <= len(path) <= 4 or not 0 <= index < len(path)
+                        or len(set(route_ids)) != len(path)
+                        or dest["id"] != dest_id.hex() or dest["id"] in route_ids
+                        or path[index]["id"] != self.nid.hex()
+                        or (index > 0 and path[index - 1]["id"] != authenticated_id.hex())
+                    ):
                         payload = cbor2.dumps({"ok": False, "reason": "wrong_node"}, canonical=True)
                         resp = Frame(PROTOCOL_VERSION, MsgType.TUNNEL_BUILD_FAIL, FLAG_RESPONSE, frame.request_id, payload)
                         writer.write(resp.encode())
                         await writer.drain()
                         continue
 
+                    contacts = [
+                        Contact(bytes.fromhex(hop["id"]), hop["host"], hop["port"])
+                        for hop in [*path, dest]
+                    ]
+                    registered = Tunnel(
+                        tunnel_id, contacts, dest_id, state=TunnelState.ACTIVE,
+                        created_at=time.monotonic(),
+                    )
                     if index == len(path) - 1:
+                        self.tunnels[tunnel_id] = registered
+                        self.tunnel_predecessors[tunnel_id] = authenticated_id
                         payload = cbor2.dumps({"ok": True, "tunnel_id": tunnel_id.hex()}, canonical=True)
                         resp = Frame(PROTOCOL_VERSION, MsgType.TUNNEL_BUILD_OK, FLAG_RESPONSE, frame.request_id, payload)
                         writer.write(resp.encode())
@@ -166,9 +226,12 @@ class Node:
                             "path": path,
                             "index": index + 1,
                             "destination_id": dest_id,
+                            "destination": dest,
                         }
                         ok = await self.rpc.tunnel_build(next_contact, next_req)
                         if ok:
+                            self.tunnels[tunnel_id] = registered
+                            self.tunnel_predecessors[tunnel_id] = authenticated_id
                             payload = cbor2.dumps({"ok": True, "tunnel_id": tunnel_id.hex()}, canonical=True)
                             resp = Frame(PROTOCOL_VERSION, MsgType.TUNNEL_BUILD_OK, FLAG_RESPONSE, frame.request_id, payload)
                         else:
@@ -184,40 +247,27 @@ class Node:
                     payload = bytes(req["payload"])
 
                     tunnel = self.tunnels.get(tunnel_id)
-                    if tunnel is None:
+                    if (
+                        tunnel is None or not tunnel.is_active()
+                        or time.monotonic() - tunnel.created_at >= tunnel.ttl
+                        or self.tunnel_predecessors.get(tunnel_id) != authenticated_id
+                    ):
                         payload = cbor2.dumps({"ok": False, "reason": "unknown_tunnel"}, canonical=True)
                         resp = Frame(PROTOCOL_VERSION, MsgType.TUNNEL_ACK, FLAG_RESPONSE, frame.request_id, payload)
                         writer.write(resp.encode())
                         await writer.drain()
                         continue
 
-                    path = [{"id": c.node_id.hex(), "host": c.host, "port": c.port} for c in tunnel.path]
-                    if self.nid.hex() in [p["id"] for p in path]:
-                        idx = next(i for i, p in enumerate(path) if p["id"] == self.nid.hex())
-                        if idx == len(path) - 1:
-                            dest_contact = self.routing.get(tunnel.destination_id)
-                            if dest_contact:
-                                app_ok = await self.rpc.app_message(dest_contact, payload)
-                                if app_ok:
-                                    payload = cbor2.dumps({"ok": True, "delivered": True}, canonical=True)
-                                else:
-                                    payload = cbor2.dumps({"ok": False, "reason": "delivery_failed"}, canonical=True)
-                            else:
-                                payload = cbor2.dumps({"ok": True, "delivered": True}, canonical=True)
+                    relay_ids = [contact.node_id for contact in tunnel.path[:-1]]
+                    ok = False
+                    if self.nid in relay_ids:
+                        index = relay_ids.index(self.nid)
+                        next_hop = tunnel.path[index + 1]
+                        if index == len(relay_ids) - 1:
+                            ok = await self.rpc.app_message(next_hop, payload)
                         else:
-                            next_hop = path[idx + 1]
-                            next_contact = Contact(
-                                node_id=bytes.fromhex(next_hop["id"]),
-                                host=next_hop["host"],
-                                port=next_hop["port"],
-                            )
-                            ok = await self.rpc.tunnel_data(next_contact, tunnel_id, payload)
-                            if ok:
-                                payload = cbor2.dumps({"ok": True, "forwarded": True}, canonical=True)
-                            else:
-                                payload = cbor2.dumps({"ok": False, "reason": "forward_failed"}, canonical=True)
-                    else:
-                        payload = cbor2.dumps({"ok": False, "reason": "not_in_path"}, canonical=True)
+                            ok = await self.rpc.tunnel_data(next_hop, tunnel_id, payload)
+                    payload = cbor2.dumps({"ok": ok}, canonical=True)
 
                     resp = Frame(PROTOCOL_VERSION, MsgType.TUNNEL_ACK, FLAG_RESPONSE, frame.request_id, payload)
                     writer.write(resp.encode())
@@ -232,8 +282,11 @@ class Node:
                         shared = derive_shared_key(self.e2e_priv, ephemeral_pub)
                         plaintext = decrypt_message(shared, ciphertext)
                         text = plaintext.decode()
-                        self.app_inbox.append({"message_id": msg_id, "text": text})
-                        print(f"[{tag}] APP_MESSAGE received: {text!r} (id={msg_id.hex()[:8]})")
+                        if len(msg_id) != 16:
+                            raise ValueError("Invalid message ID")
+                        if self.received_messages.check_and_add(msg_id):
+                            self.app_inbox.append({"message_id": msg_id, "text": text})
+                            print(f"[{tag}] APP_MESSAGE received: {text!r} (id={msg_id.hex()[:8]})")
                         payload = cbor2.dumps({"ok": True, "message_id": msg_id.hex()}, canonical=True)
                     except Exception as e:
                         print(f"[{tag}] APP_MESSAGE decrypt failed: {e}")
@@ -264,18 +317,22 @@ class Node:
         print(f"[{tag}] bootstrapping from {peer_host}:{peer_port}")
         try:
             reader, writer = await asyncio.open_connection(peer_host, peer_port, ssl=self.client_ssl_ctx)
-            rid = uuid.uuid4().bytes
-            writer.write(Frame(PROTOCOL_VERSION, MsgType.PING, 0, rid, b"").encode())
-            await writer.drain()
-            resp = await read_frame(reader)
-            writer.close()
-            await writer.wait_closed()
-
-            data = cbor2.loads(resp.payload)
-            peer_id = bytes.fromhex(data["node_id"])
+            try:
+                peer_id = peer_node_id(writer)
+                rid = uuid.uuid4().bytes
+                writer.write(Frame(PROTOCOL_VERSION, MsgType.PING, 0, rid, b"").encode())
+                await writer.drain()
+                resp = await read_frame(reader)
+                if resp.type != MsgType.PONG or resp.request_id != rid:
+                    raise ValueError("Invalid bootstrap response")
+                if bytes.fromhex(cbor2.loads(resp.payload)["node_id"]) != peer_id:
+                    raise ValueError("Bootstrap identity differs from TLS certificate")
+            finally:
+                writer.close()
+                await writer.wait_closed()
 
             contact = Contact(peer_id, peer_host, peer_port)
-            self.routing.add(contact)
+            await self.remember_contact(contact)
             print(f"[{tag}] added bootstrap contact {peer_id.hex()[:8]}")
 
             print(f"[{tag}] starting self-lookup...")
@@ -288,7 +345,7 @@ class Node:
             )
             for c in stats.result:
                 if c.node_id != self.nid:
-                    self.routing.add(c)
+                    await self.remember_contact(c)
             print(f"[{tag}] self-lookup done: {stats.iterations} iters, {stats.rpc_count} RPCs")
 
         except Exception as e:
@@ -320,7 +377,7 @@ class Node:
         )
         ok_count = sum(1 for r in results if r is True)
         print(f"[{self.nid.hex()[:8]}] put_record: {ok_count}/{len(candidates)} replicas confirmed")
-        return ok_count >= min(2, len(candidates))
+        return ok_count >= 2
 
     async def get_record(self, key: bytes) -> Optional[NodeRecord]:
         rec = self.storage.get(key)
@@ -350,6 +407,12 @@ class Node:
 
     async def build_tunnel(self, dest_id: bytes, min_relays: int = 2, max_relays: int = 3) -> Optional[Tunnel]:
         candidates = self.routing.closest(dest_id, n=10)
+        lookup = await iterative_find_node(self.nid, dest_id, candidates, self.rpc.find_node, self.k)
+        destination = next((contact for contact in lookup.result if contact.node_id == dest_id), None)
+        if destination is None:
+            return None
+        available = await asyncio.gather(*(self.rpc.ping(contact) for contact in candidates))
+        candidates = [contact for contact, online in zip(candidates, available) if online]
         tunnel = new_tunnel(
             self_id=self.nid,
             dest_id=dest_id,
@@ -365,17 +428,18 @@ class Node:
             {"id": c.node_id.hex(), "host": c.host, "port": c.port}
             for c in tunnel.path
         ]
-        full_path.append({"id": dest_id.hex(), "host": "0.0.0.0", "port": 0})
 
         first = tunnel.path[0]
         req = {
             "tunnel_id": tunnel.tunnel_id,
-            "path": full_path[:-1],
+            "path": full_path,
+            "destination": {"id": dest_id.hex(), "host": destination.host, "port": destination.port},
             "index": 0,
             "destination_id": dest_id,
         }
         ok = await self.rpc.tunnel_build(first, req)
         if ok:
+            tunnel.created_at = time.monotonic()
             tunnel.state = TunnelState.ACTIVE
             self.tunnels[tunnel.tunnel_id] = tunnel
             print(f"[{self.nid.hex()[:8]}] tunnel {tunnel.tunnel_id.hex()[:8]} ACTIVE")
@@ -386,7 +450,7 @@ class Node:
             return None
 
     async def send_via_tunnel(self, tunnel: Tunnel, payload: bytes) -> bool:
-        if not tunnel.is_active():
+        if not tunnel.is_active() or time.monotonic() - tunnel.created_at >= tunnel.ttl:
             print(f"[{self.nid.hex()[:8]}] send_via_tunnel: tunnel not active")
             return False
         first = tunnel.path[0]
@@ -486,18 +550,17 @@ class Node:
 
                 elif cmd == "help":
                     print("Commands: table, id, find <prefix>, tunnel <prefix>, msg <prefix> <text>, inbox")
+            except EOFError:
+                return
             except Exception as e:
                 print(f"CLI error: {e}")
 
     async def run(self):
-        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        srv_ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.tls_key_path))
-        srv_ctx.verify_mode = ssl.CERT_NONE
+        srv_ctx = create_server_context(self.cert_path, self.tls_key_path, self.trust_bundle)
 
         server = await asyncio.start_server(self.handle_conn, "0.0.0.0", self.port, ssl=srv_ctx)
         tag = self.nid.hex()[:8]
-        print(f"[{tag}] listening on :{self.port} (TLS 1.3)")
+        print(f"[{tag}] listening on :{self.port} (TLS 1.3 mTLS)")
         print(f"[{tag}] Type 'help' for commands")
 
         async with server:
@@ -508,8 +571,13 @@ class Node:
                 host, _, p = peer.partition(":")
                 asyncio.create_task(self.bootstrap(host, int(p)))
 
-            asyncio.create_task(self.cli())
-            await asyncio.Event().wait()
+            tasks = [asyncio.create_task(self.cli()), asyncio.create_task(self.maintain_dht())]
+            try:
+                await tasks[1]
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def main():

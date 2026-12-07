@@ -48,6 +48,7 @@ from pathlib import Path
 from src.identity.keys import load_identity, node_id
 from src.dht.record import make_record
 from src.dht.rpc import RpcManager
+from src.security.tls import create_client_context
 from src.dht.kbucket import Contact
 
 async def main():
@@ -60,11 +61,7 @@ async def main():
     key = load_identity(state / 'node_key.ed25519')
     nid = node_id(key)
     rec = make_record(key, [f'127.0.0.1:{store_port}'], sequence_number=seq)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain(certfile=str(state / 'node.pem'), keyfile=str(state / 'node_tls_key.pem'))
+    ctx = create_client_context(state / "node.pem", state / "node_tls_key.pem", Path("trusted-peers.pem"))
     rpc = RpcManager(local_id=nid, local_port=store_port, ssl_context=ctx)
     boot_id = node_id(load_identity(Path('state1/node_key.ed25519')))
     contacts = await rpc.find_node(Contact(boot_id, '127.0.0.1', boot_port), rec.record_key())
@@ -92,6 +89,7 @@ from pathlib import Path
 from src.identity.keys import load_identity, node_id
 from src.dht.record import make_record
 from src.dht.rpc import RpcManager
+from src.security.tls import create_client_context
 from src.dht.kbucket import Contact
 
 async def main():
@@ -104,11 +102,7 @@ async def main():
     key = load_identity(state / 'node_key.ed25519')
     nid = node_id(key)
     rec = make_record(key, [f'127.0.0.1:{store_port}'], sequence_number=seq)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain(certfile=str(state / 'node.pem'), keyfile=str(state / 'node_tls_key.pem'))
+    ctx = create_client_context(state / "node.pem", state / "node_tls_key.pem", Path("trusted-peers.pem"))
     rpc = RpcManager(local_id=nid, local_port=store_port, ssl_context=ctx)
     boot_id = node_id(load_identity(Path('state1/node_key.ed25519')))
     contacts = await rpc.find_node(Contact(boot_id, '127.0.0.1', boot_port), rec.record_key())
@@ -145,6 +139,7 @@ import asyncio, ssl, uuid, sys
 from pathlib import Path
 from src.identity.keys import load_identity, node_id
 from src.dht.rpc import RpcManager
+from src.security.tls import create_client_context
 from src.dht.kbucket import Contact
 from src.tunnel.manager import new_tunnel
 import cbor2
@@ -158,11 +153,7 @@ async def main():
     state = Path(f'state{init_idx}')
     key = load_identity(state / 'node_key.ed25519')
     nid = node_id(key)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain(certfile=str(state / 'node.pem'), keyfile=str(state / 'node_tls_key.pem'))
+    ctx = create_client_context(state / "node.pem", state / "node_tls_key.pem", Path("trusted-peers.pem"))
     rpc = RpcManager(local_id=nid, local_port=init_port, ssl_context=ctx)
     target = bytes.fromhex(dest_hex)
 
@@ -208,6 +199,7 @@ import asyncio, ssl, uuid, sys
 from pathlib import Path
 from src.identity.keys import load_identity, node_id
 from src.dht.rpc import RpcManager
+from src.security.tls import create_client_context
 from src.dht.kbucket import Contact
 from src.tunnel.manager import new_tunnel
 import cbor2
@@ -221,11 +213,7 @@ async def main():
     state = Path(f'state{init_idx}')
     key = load_identity(state / 'node_key.ed25519')
     nid = node_id(key)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain(certfile=str(state / 'node.pem'), keyfile=str(state / 'node_tls_key.pem'))
+    ctx = create_client_context(state / "node.pem", state / "node_tls_key.pem", Path("trusted-peers.pem"))
     rpc = RpcManager(local_id=nid, local_port=init_port, ssl_context=ctx)
     target = bytes.fromhex(dest_hex)
 
@@ -273,6 +261,7 @@ import asyncio, ssl, sys
 from pathlib import Path
 from src.identity.keys import load_identity, node_id
 from src.dht.rpc import RpcManager
+from src.security.tls import create_client_context
 from src.dht.kbucket import Contact
 from src.dht.lookup import iterative_find_node
 
@@ -283,11 +272,7 @@ async def main():
 
     state = Path(f'state{init_idx}')
     nid = node_id(load_identity(state / 'node_key.ed25519'))
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain(certfile=str(state / 'node.pem'), keyfile=str(state / 'node_tls_key.pem'))
+    ctx = create_client_context(state / "node.pem", state / "node_tls_key.pem", Path("trusted-peers.pem"))
     rpc = RpcManager(local_id=nid, local_port=init_port, ssl_context=ctx)
     target = bytes.fromhex(target_hex)
 

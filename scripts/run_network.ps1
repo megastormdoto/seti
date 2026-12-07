@@ -11,6 +11,10 @@ $procs = @()
 
 Write-Host "=== Starting $N nodes (scheme: $Scheme) ===" -ForegroundColor Cyan
 
+$states = @(1..$N | ForEach-Object { "$BaseDir$_" })
+& python -m src.security.provision trusted-peers.pem @states
+if ($LASTEXITCODE -ne 0) { throw "TLS identity provisioning failed" }
+
 for ($i = 1; $i -le $N; $i++) {
     $port = [int]$BasePort + $i
     $stateDir = "$BaseDir$i"
@@ -25,6 +29,7 @@ for ($i = 1; $i -le $N; $i++) {
     $envVars = @{
         STATE_DIR = $stateDir
         PORT = "$port"
+        TLS_TRUST_BUNDLE = (Join-Path $root "trusted-peers.pem")
     }
     if ($bootstrap) { $envVars["BOOTSTRAP_PEERS"] = $bootstrap }
 

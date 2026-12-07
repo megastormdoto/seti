@@ -29,7 +29,10 @@ async def iterative_find_node(
     stats = LookupStats(lookup_id=uuid.uuid4().hex[:8], target=target)
 
     # Инициализация: сортируем известные контакты по удаленности от цели
-    shortlist = sorted(initial_contacts, key=lambda c: distance_int(c.node_id, target))
+    shortlist = sorted(
+        (contact for contact in initial_contacts if contact.node_id != local_id),
+        key=lambda c: distance_int(c.node_id, target),
+    )
     queried = set()
 
     if any(c.node_id == target for c in shortlist):
@@ -63,7 +66,7 @@ async def iterative_find_node(
 
         # Обновляем список кандидатов
         for nc in new_contacts:
-            if nc.node_id not in queried and nc.node_id not in [c.node_id for c in shortlist]:
+            if nc.node_id != local_id and nc.node_id not in queried and nc.node_id not in [c.node_id for c in shortlist]:
                 shortlist.append(nc)
 
         # Сортируем и оставляем только k ближайших

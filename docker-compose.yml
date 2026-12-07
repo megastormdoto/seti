@@ -1,11 +1,25 @@
 services:
+  provision:
+    build: .
+    command: ["python", "-m", "src.security.provision", "/trust/trusted-peers.pem", "/state1", "/state2"]
+    volumes:
+      - node1_state:/state1
+      - node2_state:/state2
+      - trust:/trust
+
   node1:
     build: .
     environment:
       STATE_DIR: /state
       PORT: "7000"
+      TLS_TRUST_BUNDLE: /trust/trusted-peers.pem
+      ADVERTISE_HOST: node1
     volumes:
       - node1_state:/state
+      - trust:/trust:ro
+    depends_on:
+      provision:
+        condition: service_completed_successfully
     networks: [overlay]
 
   node2:
@@ -14,12 +28,20 @@ services:
       STATE_DIR: /state
       PORT: "7000"
       BOOTSTRAP_PEERS: "node1:7000"
+      TLS_TRUST_BUNDLE: /trust/trusted-peers.pem
+      ADVERTISE_HOST: node2
     volumes:
       - node2_state:/state
-    depends_on: [node1]
+      - trust:/trust:ro
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+      node1:
+        condition: service_started
     networks: [overlay]
 
 volumes:
+  trust:
   node1_state:
   node2_state:
 

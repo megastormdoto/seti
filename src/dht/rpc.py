@@ -3,8 +3,7 @@ import uuid
 import cbor2
 import ssl
 from typing import Dict, List, Optional
-from cryptography import x509
-from cryptography.x509.oid import NameOID
+from src.security.tls import peer_node_id
 from src.transport.frame import Frame, read_frame, MsgType, PROTOCOL_VERSION, FLAG_RESPONSE, DEFAULT_TIMEOUT
 from src.dht.kbucket import Contact
 from src.dht.record import NodeRecord
@@ -28,17 +27,10 @@ class RpcManager:
                 asyncio.open_connection(host, port, ssl=self.ssl_context), timeout=DEFAULT_TIMEOUT
             )
 
-            if self.ssl_context and expected_peer_id:
-                ssl_obj = writer.get_extra_info("ssl_object")
-                peer_cert_der = ssl_obj.getpeercert(binary_form=True)
-                if peer_cert_der:
-                    cert = x509.load_der_x509_certificate(peer_cert_der)
-                    cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-                    if not cn_attrs:
-                        raise ValueError("Certificate missing CN")
-                    cn = cn_attrs[0].value
-                    if bytes.fromhex(cn) != expected_peer_id:
-                        raise ValueError(f"TLS Certificate NodeID mismatch! Expected {expected_peer_id.hex()}, got {cn}")
+            if self.ssl_context:
+                actual_peer_id = peer_node_id(writer)
+                if expected_peer_id is not None and actual_peer_id != expected_peer_id:
+                    raise ValueError("TLS peer does not match expected NodeID")
 
             frame = Frame(PROTOCOL_VERSION, msg_type, 0, rid, payload)
             writer.write(frame.encode())
@@ -139,7 +131,7 @@ class RpcManager:
                 MsgType.TUNNEL_DATA, cbor2.dumps(req, canonical=True),
                 expected_peer_id=contact.node_id,
             )
-            return resp.type == MsgType.TUNNEL_ACK
+            return resp.type == MsgType.TUNNEL_ACK and cbor2.loads(resp.payload).get("ok") is True
         except Exception:
             return False
 
@@ -150,6 +142,6 @@ class RpcManager:
                 MsgType.APP_MESSAGE, payload,
                 expected_peer_id=contact.node_id,
             )
-            return resp.type == MsgType.APP_ACK
+            return resp.type == MsgType.APP_ACK and cbor2.loads(resp.payload).get("ok") is True
         except Exception:
             return False
